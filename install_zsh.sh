@@ -1,171 +1,153 @@
 #!/bin/bash
+set -eo pipefail
 
-# Function to check if a command exists
 command_exists() {
-    command -v "$1" &>/dev/null
+    command -v "$1" >/dev/null 2>&1
 }
 
-# Check if a directory exists
-dir_exists() {
-    [[ -d "$1" ]]
+download() {
+    curl -fsSL --retry 3 --connect-timeout 15 "$1" -o "$2"
 }
 
-# Check the operating system
-OS=$(uname -s)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 
-# Check if sudo is available
-if command_exists sudo; then
-    sudo_prefix="sudo"
-else
-    sudo_prefix=""
-fi
+apt_run() {
+    $sudo_prefix env DEBIAN_FRONTEND=noninteractive apt-get \
+        -o Acquire::Retries=3 -o APT::Update::Error-Mode=any "$@"
+}
 
-# 1. Install Zsh
-echo "1. Installing Zsh..."
-if command_exists zsh; then
-    echo "Zsh is already installed"
-else
-    if [[ "$OS" == "Darwin" ]]; then
-        echo "macOS detected. Installing Zsh using Homebrew..."
+has_package() {
+    apt-cache show "$1" 2>/dev/null | grep '^Package:' >/dev/null
+}
+
+add_repo() {
+    local name=$1 key=$2 repo=$3
+    download "$key" "$tmp/$name.asc"
+    gpg --batch --dearmor -o "$tmp/$name.gpg" "$tmp/$name.asc"
+    $sudo_prefix install -Dm644 "$tmp/$name.gpg" "/etc/apt/keyrings/$name.gpg"
+    echo "deb [signed-by=/etc/apt/keyrings/$name.gpg] $repo" > "$tmp/$name.list"
+    $sudo_prefix install -m644 "$tmp/$name.list" "/etc/apt/sources.list.d/$name.list"
+}
+
+echo "Installing Zsh and command-line tools..."
+case $(uname -s) in
+    Darwin)
         if ! command_exists brew; then
-            echo "Homebrew not found, installing Homebrew..."
-            $sudo_prefix /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+            download https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh "$tmp/brew.sh"
+            /bin/bash "$tmp/brew.sh"
+            for brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+                if [[ -x "$brew" ]]; then
+                    eval "$("$brew" shellenv)"
+                    break
+                fi
+            done
         fi
-        $sudo_prefix brew install zsh gpg git
-    elif [[ "$OS" == "Linux" ]]; then
-        echo "Ubuntu/Debian detected. Installing Zsh using apt..."
-        $sudo_prefix apt update
-        $sudo_prefix apt install -y zsh git gpg
-    else
-        echo "Unsupported OS detected. Please install Zsh manually."
+        brew install zsh gpg git starship font-hack-nerd-font bat glow poppler \
+            eza hexyl mediainfo exiftool chafa fzf tldr zoxide
+        ;;
+    Linux)
+        command_exists apt-get || { echo "Ubuntu/Debian with apt-get required." >&2; exit 1; }
+        sudo_prefix=""
+        if (( EUID != 0 )); then
+            command_exists sudo || { echo "Please install sudo or run as root." >&2; exit 1; }
+            sudo_prefix=sudo
+        fi
+
+        # Older runs without curl left an empty key that blocks every apt update.
+        charm_list=/etc/apt/sources.list.d/charm.list
+        if [[ ! -s /etc/apt/keyrings/charm.gpg && -f "$charm_list" ]] &&
+            [[ $(cat "$charm_list") == 'deb [signed-by=/etc/apt/keyrings/charm.gpg] https://repo.charm.sh/apt/ * *' ]]; then
+            $sudo_prefix mv --backup=numbered "$charm_list" "$charm_list.disabled"
+        fi
+
+        apt_run update
+        tldr_pkg=""
+        if ! command_exists tldr; then
+            tldr_pkg=tldr
+            has_package tldr || tldr_pkg=tealdeer
+        fi
+        apt_run install -y --no-install-recommends zsh git curl ca-certificates gpg \
+            bat poppler-utils hexyl mediainfo exiftool chafa fzf $tldr_pkg zoxide
+
+        if ! command_exists eza && ! has_package eza; then
+            add_repo gierens https://raw.githubusercontent.com/eza-community/eza/main/deb.asc \
+                'https://deb.gierens.de stable main'
+        fi
+        if ! command_exists glow && ! has_package glow; then
+            add_repo charm https://repo.charm.sh/apt/gpg.key 'https://repo.charm.sh/apt/ * *'
+        fi
+        if [[ -f "$tmp/gierens.list" || -f "$tmp/charm.list" ]]; then
+            apt_run update
+        fi
+        for tool in eza glow; do
+            command_exists "$tool" || apt_run install -y --no-install-recommends "$tool"
+        done
+        echo "Please install a Nerd Font on your terminal host."
+        ;;
+    *)
+        echo "Unsupported OS. Use macOS, Ubuntu or Debian." >&2
         exit 1
-    fi
+        ;;
+esac
+
+if ! command_exists starship; then
+    download https://starship.rs/install.sh "$tmp/starship.sh"
+    sh "$tmp/starship.sh" --yes
 fi
 
-# Set Zsh as default shell
-echo "2. Setting Zsh as the default shell..."
-if [ ! -f ~/.zshrc ]; then
-    touch ~/.zshrc
-fi
-
-# 2. Install Oh My Zsh
-echo "3. Installing Oh My Zsh..."
-if [[ ! -d "$HOME/.oh-my-zsh" ]]; then
-    sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
-else
-    echo "Oh My Zsh is already installed"
-fi
-
-# 3. Install Oh My Zsh plugins
-echo "4. Installing Oh My Zsh plugins..."
-ZSH_CUSTOM=${ZSH_CUSTOM:-~/.oh-my-zsh/custom}
-
-# Install zsh-autosuggestions plugin
-if ! dir_exists "$ZSH_CUSTOM/plugins/zsh-autosuggestions"; then
-    git clone https://github.com/zsh-users/zsh-autosuggestions "$ZSH_CUSTOM/plugins/zsh-autosuggestions"
-fi
-
-# Install zsh-syntax-highlighting plugin
-if ! dir_exists "$ZSH_CUSTOM/plugins/zsh-syntax-highlighting"; then
-    git clone https://github.com/zsh-users/zsh-syntax-highlighting "$ZSH_CUSTOM/plugins/zsh-syntax-highlighting"
-fi
-
-# Enable plugins in .zshrc (cross-platform fix)
-echo "5. Enabling plugins in .zshrc..."
-if [[ "$OS" == "Darwin" ]]; then
-    sed -i '' 's/plugins=(/plugins=(zsh-autosuggestions zsh-syntax-highlighting /' ~/.zshrc
-else
-    sed -i 's/plugins=(/plugins=(zsh-autosuggestions zsh-syntax-highlighting /' ~/.zshrc
-fi
-
-# 4. Install Starship
-echo "6. Installing Starship..."
-if command_exists starship; then
-    echo "Starship is already installed"
-else
-    curl -sS https://starship.rs/install.sh | sh -s -- --yes
-fi
-
-# Add Starship initialization to .zshrc
-echo "7. Adding Starship initialization to .zshrc..."
-if ! grep -q 'eval "$(starship init zsh)"' ~/.zshrc; then
-    echo 'eval "$(starship init zsh)"' >> ~/.zshrc
-fi
-
-# 5. Install Nerd Font (Hack Nerd Font)
-echo "8. Installing Hack Nerd Font..."
-if [[ "$OS" == "Darwin" ]]; then
-    brew install font-hack-nerd-font
-elif [[ "$OS" == "Linux" ]]; then
-    echo "Please manually install a Nerd Font on Linux."
-fi
-
-# 6. Install Catppuccin Powerline theme for Starship
-echo "9. Configuring Catppuccin Powerline theme..."
-mkdir -p ~/.config
-starship preset catppuccin-powerline -o ~/.config/starship.toml
-
-echo -e "\nYou can change the Starship theme palette by editing ~/.config/starship.toml"
-echo "Options: catppuccin_mocha, frappe, macchiato, latte"
-
-# 7. Install tools（已修复：poppler-utils → poppler）
-echo "10. Installing tools: bat, glow, poppler, eza, hexyl, mediainfo, exiftool, chafa..."
-if [[ "$OS" == "Darwin" ]]; then
-    brew install bat glow poppler eza hexyl mediainfo exiftool chafa
-elif [[ "$OS" == "Linux" ]]; then
-    if command_exists apt; then
-        apt update
-        apt install -y bat poppler-utils eza hexyl mediainfo exiftool chafa
-        mkdir -p /etc/apt/keyrings
-        curl -fsSL https://repo.charm.sh/apt/gpg.key | $sudo_prefix gpg --dearmor -o /etc/apt/keyrings/charm.gpg
-        echo "deb [signed-by=/etc/apt/keyrings/charm.gpg] https://repo.charm.sh/apt/ * *" | $sudo_prefix tee /etc/apt/sources.list.d/charm.list
-        $sudo_prefix apt update && $sudo_prefix apt install glow
+echo "Installing Oh My Zsh and plugins..."
+omz="$HOME/.oh-my-zsh"
+if [[ ! -s "$omz/oh-my-zsh.sh" ]]; then
+    git clone --depth 1 https://github.com/ohmyzsh/ohmyzsh.git "$tmp/oh-my-zsh"
+    if [[ -d "$omz" ]]; then
+        # Preserve custom plugins left by an interrupted installation.
+        cp -Rn "$tmp/oh-my-zsh/." "$omz/"
     else
-        echo "Unsupported Linux package manager."
-        exit 1
+        mv "$tmp/oh-my-zsh" "$omz"
     fi
 fi
-
-# 8. Install fzf (fuzzy finder)
-echo "11. Installing fzf..."
-if ! command_exists fzf; then
-    if [[ "$OS" == "Darwin" ]]; then
-        brew install fzf
-    elif [[ "$OS" == "Linux" ]]; then
-        $sudo_prefix apt install -y fzf
+custom=${ZSH_CUSTOM:-$omz/custom}
+for plugin in zsh-autosuggestions zsh-syntax-highlighting; do
+    dest="$custom/plugins/$plugin"
+    if [[ ! -s "$dest/$plugin.plugin.zsh" ]]; then
+        git clone --depth 1 "https://github.com/zsh-users/$plugin.git" "$dest"
     fi
-else
-    echo "fzf is already installed"
+done
+
+echo "Configuring Zsh, Starship and Yazi..."
+mkdir -p "$HOME/.config/yazi"
+if [[ ! -s "$HOME/.config/starship.toml" ]]; then
+    starship preset catppuccin-powerline -o "$tmp/starship.toml"
+    cp "$tmp/starship.toml" "$HOME/.config/starship.toml"
 fi
 
-# 9. Install tldr (simplified man pages)
-echo "12. Installing tldr..."
-if ! command_exists tldr; then
-    if [[ "$OS" == "Darwin" ]]; then
-        brew install tldr
-    elif [[ "$OS" == "Linux" ]]; then
-        $sudo_prefix apt install -y tldr
-    fi
-else
-    echo "tldr is already installed"
+rc="$HOME/.zshrc"
+touch "$rc"
+if ! grep -Eq '^[[:space:]]*(source|\.)[[:space:]].*oh-my-zsh\.sh' "$rc"; then
+    cat >> "$rc" <<'EOF'
+
+export ZSH="$HOME/.oh-my-zsh"
+ZSH_THEME=""
+plugins=(git zsh-autosuggestions zsh-syntax-highlighting)
+source "$ZSH/oh-my-zsh.sh"
+EOF
+elif ! grep -Eq '^[[:space:]]*plugins\+?=\(.*zsh-autosuggestions.*zsh-syntax-highlighting' "$rc"; then
+    awk '/^[[:space:]]*(source|\.)[[:space:]].*oh-my-zsh\.sh/ && !added {
+        print "typeset -aU plugins"
+        print "plugins+=(zsh-autosuggestions zsh-syntax-highlighting)"
+        added=1
+    } {print}' "$rc" > "$tmp/zshrc"
+    cp "$rc" "$(mktemp "$rc.bak.XXXXXX")"
+    cat "$tmp/zshrc" > "$rc"
+fi
+starship_init="eval \"\$(starship init zsh)\""
+if ! grep -Fqx "$starship_init" "$rc"; then
+    printf '\n%s\n' "$starship_init" >> "$rc"
 fi
 
-# 10. Install zoxide (smarter `cd` command)
-echo "13. Installing zoxide..."
-if ! command_exists zoxide; then
-    if [[ "$OS" == "Darwin" ]]; then
-        brew install zoxide
-    elif [[ "$OS" == "Linux" ]]; then
-        $sudo_prefix apt install -y zoxide
-    fi
-else
-    echo "zoxide is already installed"
-fi
-
-# 11. Create yazi.toml configuration file
-echo "13. Creating yazi.toml configuration file..."
-mkdir -p ~/.config/yazi
-cat <<EOL > ~/.config/yazi/yazi.toml
+if [[ ! -s "$HOME/.config/yazi/yazi.toml" ]]; then
+    cat > "$HOME/.config/yazi/yazi.toml" <<'EOL'
 [mgr]
 ratio = [1, 2, 8]
 sort_by = "alphabetical"
@@ -179,8 +161,6 @@ max_height = 1350
 image_quality = 80
 image_filter = "lanczos3"
 EOL
+fi
 
-# 12. Restart terminal (optional)
-echo "✅ Installation completed successfully!"
-echo -e "⚠️ 请重启终端生效所有配置\n"
-echo -e "Now, restarting the terminal..."
+echo "✅ Installation completed successfully! Run 'exec zsh' to start Zsh."
